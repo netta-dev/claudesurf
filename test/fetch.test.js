@@ -154,7 +154,7 @@ test("the gate's pre-check refuses an unlisted host before anything is sent, wit
 
 test('a working tab off http(s) answers navigate first', async (t) => {
   const ctx = fakeSession({ t });
-  await require('../server/browser').enableTargets(ctx.conn);
+  await require('../server/browser').enableTargets(ctx.conn, ctx.downloads.incoming);
   const session = await ctx.sessions.ensure('s1');
   assert.deepStrictEqual(await failure(fetch(ctx.context, session, { url: 'http://a.test/x' }, Date.now() + 5_000)), {
     outcome: 'error', message: 'The working tab is not on an http(s) page; navigate first.',

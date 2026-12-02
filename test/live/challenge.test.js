@@ -1,6 +1,6 @@
 // These tests exercise challenge detection against headless Chrome, using 127.0.0.2
 // for cross-site frames and test vendor rows for widgets; related fake-browser tests
-// live in test/challenge.test.js, and download tests live in test/live/read.test.js.
+// live in test/challenge.test.js.
 // The optional headful case (CLAUDESURF_LIVE_HEADFUL=1) tests urgency marks against
 // the window manager through xprop, with a recording notify-send to suppress notices.
 

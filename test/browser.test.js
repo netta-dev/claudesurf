@@ -35,15 +35,15 @@ test('launch completes the handshake and writes the record; the record stays whe
   assert.strictEqual(JSON.parse(fs.readFileSync(record, 'utf8')).pid, next.child.pid, 'the next launch overwrites the record');
 });
 
-test('enableTargets sends a flattened, paused auto-attach for page, iframe, and worker targets, then download denial', async () => {
-  const { fake, conn } = fakeSession();
-  await browser.enableTargets(conn);
+test('enableTargets sends a flattened, paused auto-attach for page, iframe, and worker targets, then has Chrome save each download under its guid in the path it was given and report it at browser level', async () => {
+  const { fake, conn, downloads } = fakeSession();
+  await browser.enableTargets(conn, downloads.incoming);
   assert.deepStrictEqual(fake.calls.map((c) => c.method), ['Target.setAutoAttach', 'Browser.setDownloadBehavior']);
   assert.deepStrictEqual(fake.calls[0].params, {
     autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
     filter: [{ type: 'page' }, { type: 'iframe' }, { type: 'worker' }, { type: 'shared_worker' }, { type: 'service_worker' }],
   });
-  assert.deepStrictEqual(fake.calls[1].params, { behavior: 'deny' });
+  assert.deepStrictEqual(fake.calls[1].params, { behavior: 'allowAndName', downloadPath: downloads.incoming, eventsEnabled: true });
   conn.close();
 });
 

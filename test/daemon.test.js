@@ -7,7 +7,7 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
 const path = require('path');
-const { spawnDaemon, request, refsIn, waitFor, sleep, callBridge, tmpDir, readToolLog } = require('./helpers');
+const { spawnDaemon, request, refsIn, waitFor, sleep, callBridge, tmpDir, readToolLog, printedPath } = require('./helpers');
 const { LABEL_MAX } = require('../server/action-support');
 
 const script = (name) => path.join(__dirname, 'fakes', 'scripts', name);
@@ -119,6 +119,64 @@ test('hidden=true reaches the read: the count line is there either way, the list
     const listed = await own.call('d1', 'claudesurf_read', 'page', { hidden: true });
     assert.match(listed.payload, /\nHidden: 1 control on the page \(listed at the end\)\n/);
     assert.ok(listed.payload.endsWith('## Hidden elements (1)\n[e103] button "Shade" (hidden)'), listed.payload);
+  } finally {
+    own.stop();
+  }
+});
+
+test("a launch that fails leaves the downloads directory's .incoming folder alone, since another daemon may be downloading into it", async () => {
+  const own = await spawnDaemon({ env: { CLAUDESURF_FAKE_EXIT: '21' } });
+  try {
+    const incoming = path.join(own.dir, 'downloads', '.incoming');
+    fs.mkdirSync(incoming, { recursive: true });
+    fs.writeFileSync(path.join(incoming, 'guid.crdownload'), 'partial');
+    const r = await own.call('d1', 'claudesurf_act', 'navigate', { url: 'http://fake.test/', name: 'launch fails' });
+    assert.strictEqual(r.outcome, 'setup_error', JSON.stringify(r));
+    assert.deepStrictEqual(fs.readdirSync(incoming), ['guid.crdownload']);
+  } finally {
+    own.stop();
+  }
+});
+
+test("a downloads directory that can't be prepared after a launch answers setup_error and closes the browser", async () => {
+  const dir = tmpDir('claudesurf-blocked-downloads');
+  const file = path.join(dir, 'file');
+  fs.writeFileSync(file, '');
+  const own = await spawnDaemon({ env: { CLAUDESURF_DOWNLOADS_DIR: path.join(file, 'downloads') } });
+  try {
+    const r = await own.call('d1', 'claudesurf_act', 'navigate', { url: 'http://fake.test/', name: 'downloads blocked' });
+    assert.strictEqual(r.outcome, 'setup_error', JSON.stringify(r));
+    assert.match(r.message, /CLAUDESURF_DOWNLOADS_DIR/);
+    const { pid } = JSON.parse(fs.readFileSync(path.join(own.dir, 'cs.browser.json'), 'utf8'));
+    await waitFor(() => {
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+  } finally {
+    own.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a launch empties the downloads directory's .incoming folder, and a navigate to a file saves it in the session's folder", async () => {
+  const own = await spawnDaemon({ env: { CLAUDESURF_FAKE_SCRIPT: script('download-pages.js') } });
+  try {
+    const downloads = path.join(own.dir, 'downloads');
+    const incoming = path.join(downloads, '.incoming');
+    fs.mkdirSync(incoming, { recursive: true });
+    fs.writeFileSync(path.join(incoming, 'dead-guid'), 'partial');
+    await own.call('7e8b06aa-d1', 'claudesurf_act', 'navigate', { url: 'http://fake.test/', name: 'downloads' });
+    assert.deepStrictEqual(fs.readdirSync(incoming), [], 'the dead partial file went at the launch');
+    assert.strictEqual(fs.statSync(incoming).mode & 0o777, 0o700);
+    const saved = await own.call('7e8b06aa-d1', 'claudesurf_act', 'navigate', { url: 'http://fake.test/bill', name: 'downloads' });
+    assert.strictEqual(saved.outcome, 'success', JSON.stringify(saved));
+    const file = path.join(downloads, '7e8b06aa', 'bill.pdf');
+    assert.strictEqual(saved.payload, `URL: http://fake.test/\nTitle: Fake page\nNavigated: no\nDownload: saved — ${printedPath(file)} (6 B)\nChanged: not tracked (read the page first)`);
+    assert.strictEqual(fs.readFileSync(file, 'utf8'), 'binary');
   } finally {
     own.stop();
   }

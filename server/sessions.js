@@ -1,25 +1,24 @@
-// Per-session state and the target registry. A Session owns one Chrome window with an
-// identity tab and a working tab, and holds the tabs that its pages opened; every handler
-// reaches its targets through this registry, which also tracks each target's window,
-// document generation, isolated worlds, navigation, load, and download counts,
-// dismissed dialogs, and domain-gate arming.
+// This module holds per-session state and the target registry. Each Session has one
+// Chrome window with an identity tab and a working tab, and holds the tabs that its pages
+// opened. Handlers reach their targets through this registry, which also tracks, for
+// each target, its window, document generation, isolated worlds, navigation count, load
+// count, dismissed dialogs, and domain-gate arming.
 //
 // An out-of-process child frame attaches as its own target and is recorded like a
 // page, with `type: 'iframe'`, the parent target whose protocol session delivered its
-// attach, and a frame number taken from its root page's counter, which never
-// reassigns one.
+// attach, and a frame number from its root page's counter, which doesn't reuse numbers.
 //
-// A page target whose opener is a session's tab, or a frame under one, is that
-// session's from its attach: attributed with the role `opened`, numbered, and armed
-// under the domain gate before Chrome lets its first request go. Any other tab stays
-// the human's until a claim by its session-page URL. A tab that leaves its session is
+// A page target whose opener is a session's tab, or a frame under one, belongs to that
+// session from its attach: it gets the role `opened` and a number, and is armed under
+// the domain gate before Chrome lets its first request go. Any other tab stays the
+// human's until a claim by its session-page URL. A tab that leaves its session is
 // disarmed.
 //
-// Lifecycle: `attach(conn)` after every launch; `ensureWithNotes(sessionId)` creates or
-// repairs the window and arms the working tab before every action but `policy`; the
-// window's state is dropped once the working tab is gone and none of the session's tabs
-// remains in its window, and the next repair recreates it; pipe EOF drops every window
-// and target while labels survive.
+// Lifecycle: the daemon calls `attach(conn)` after each launch.
+// `ensureWithNotes(sessionId)` creates or repairs the window and arms the working tab
+// before each action except `policy`. The window's state is dropped once the working
+// tab is gone and none of the session's tabs remains in its window; the next repair
+// recreates it. Pipe EOF drops all windows and targets, and labels survive.
 
 const path = require('path');
 const { pathToFileURL } = require('url');
@@ -41,7 +40,6 @@ const SESSION_PAGE = pathToFileURL(path.join(__dirname, 'static', 'session.html'
 const WINDOW_TIMEOUT_MS = 5_000;
 const CTRL_MODIFIER = 2;
 const MAX_DIALOGS = 20;
-const MAX_DOWNLOADS = 10;
 const CROSS_DOCUMENT = new Set(['differentDocument', 'historyDifferentDocument', 'reload', 'reloadBypassingCache', 'restore', 'restoreWithPost']);
 const UNGATED = 'the working tab could not be put under the domain gate; call again';
 // The per-target auto-attach: out-of-process child frames, paused so that their
@@ -130,6 +128,9 @@ class Sessions {
     this.roleWaiters = new Map();
     // The domain gate once it has attached; arming sends Fetch.enable only while set.
     this.interceptor = null;
+    // The download tracker, which attaches after each launch; acting calls wait for
+    // downloads and report them through it.
+    this.downloads = null;
   }
 
   get count() { return this.sessions.size; }
@@ -144,7 +145,6 @@ class Sessions {
     conn.on('Page.loadEventFired', (p, sid) => this.onLoad(sid));
     conn.on('Page.domContentEventFired', (p, sid) => this.onContentLoaded(sid));
     conn.on('Page.navigatedWithinDocument', (p, sid) => this.onSameDocument(p, sid));
-    conn.on('Page.downloadWillBegin', (p, sid) => this.onDownload(p, sid));
     conn.on('Network.loadingFailed', (p, sid) => this.onRequestFailed(p, sid));
     conn.on('Page.javascriptDialogOpening', (p, sid) => this.onDialog(p, sid));
     conn.onClose(() => this.dropAll());
@@ -330,8 +330,9 @@ class Sessions {
   }
 
   // Resolves true once `predicate(target)` holds, checked now and on every notify of
-  // the target: each navigation, load, download, and counted request event, a refusal
-  // of its navigation, and each tab that it opened as it is attributed or checked. Resolves
+  // the target: each navigation, load, and counted request event, a refusal of its
+  // navigation, each tab that it opened as it is attributed or checked, and, for a
+  // session's working tab, each of the session's downloads that ends. Resolves
   // false after `timeout` ms or at `deadline`; rejects with TargetGoneError when the
   // target is destroyed or the pipe closes, and with the throw of a predicate that
   // throws on a notify.
@@ -856,24 +857,6 @@ class Sessions {
     this.notify(t);
   }
 
-  // Counts main-frame downloads for navigate's download wait and keeps their details
-  // for an acting call's Download: lines.
-  // Chrome emits this event despite download denial. A navigation to a file emits it
-  // after Chrome fails the document request (onRequestFailed).
-  // An <a download> link or blob URL can emit it without starting a navigation,
-  // including while another navigation is underway. A download therefore doesn't
-  // stop an ongoing navigation.
-  // Downloads from child frames in the page's process arrive on the page's session
-  // with the child's frame id and are excluded here.
-  onDownload({ frameId, url, suggestedFilename }, cdpSessionId) {
-    const t = this.byCdpSession(cdpSessionId);
-    if (!t || !isMainFrame(t, frameId)) return;
-    t.downloads += 1;
-    t.downloadLog.push({ n: t.downloads, url: url || '', file: suggestedFilename || '' });
-    if (t.downloadLog.length > MAX_DOWNLOADS) t.downloadLog.shift();
-    this.notify(t);
-  }
-
   onDialog({ type, message }, cdpSessionId) {
     const t = this.byCdpSession(cdpSessionId);
     if (!t) return;
@@ -950,8 +933,6 @@ class Sessions {
 // `navigationsStopped` records `navigations` when Chrome last dropped the latest
 // navigation without committing (onRequestFailed). The drop ends the navigations
 // started by that point.
-// `downloadLog` retains recent main-frame downloads as { n, url, file } for acting
-// calls. Each `n` is the download count after that event.
 // `loaderId` identifies the current document's loader. It comes from the main-frame
 // commit or the attach handler's frame-tree read when the first commit wasn't reported.
 // `clearWaited` records the generation when the wait for a challenge to clear last ran.
@@ -977,7 +958,7 @@ function targetRecord(targetInfo, cdpSessionId) {
   const t = {
     targetId, cdpSessionId, type, url: targetInfo.url || '', openerId: targetInfo.openerId || null,
     windowId: null, generation: 0, role: null, sessionId: null, worlds: new Map(), mainFrameId: null,
-    loads: 0, loadedGeneration: null, navigations: 0, navigationsAtCommit: 0, pendingLoader: null, navigationsStopped: 0, downloads: 0, downloadLog: [], sameDocument: 0, waiters: new Set(), dialogs: [],
+    loads: 0, loadedGeneration: null, navigations: 0, navigationsAtCommit: 0, pendingLoader: null, navigationsStopped: 0, sameDocument: 0, waiters: new Set(), dialogs: [],
     loaderId: null, clearWaited: null, widgetWaited: null, widgetReported: null,
     closing: false, armingSent: false, armed: false, arming: null, armingEpoch: 0,
     openerPage: null, committedWeb: false, everWorking: false,

@@ -14,7 +14,7 @@ const { respond } = require('../server/respond');
 const { ConnectionClosedError, TimeoutError } = require('../server/cdp');
 const { TargetGoneError } = require('../server/sessions');
 const { OutcomeError, EDIT_SOURCE, SELECT_SOURCE, FOCUSED_SOURCE } = require('../server/action-support');
-const { fakeSession, navigatedSession, recordingLog, readPayload, refsIn, markedRefs, sleep, waitFor } = require('./helpers');
+const { fakeSession, navigatedSession, printedPath, recordingLog, readPayload, refsIn, markedRefs, sleep, waitFor } = require('./helpers');
 const { FRAME_URL, oneFrame, attachFrame, silenceFrame } = require('./frame-setup');
 
 const MAY_HAVE_RUN = 'the action may have run, but its command timed out; read the page before repeating it';
@@ -38,7 +38,7 @@ async function outcome(promise) {
 
 test('page, click, and scroll refuse a non-http document while navigate and info work there', async (t) => {
   const ctx = fakeSession({ t });
-  await enableTargets(ctx.conn);
+  await enableTargets(ctx.conn, ctx.downloads.incoming);
   const session = await ctx.sessions.ensure('s1');
   for (const p of [readPayload(ctx.sessions, session, { maxChars: 10, offset: 0, hidden: false }), input.click(ctx.context, session, { ref: 'e1' }), input.scroll(ctx.context, session, { direction: 'down', amount: 10 })]) {
     const { fail } = await outcome(p);
@@ -420,7 +420,7 @@ function field(label, extra = {}) {
 
 test('type, select, and press on a fresh working tab\'s session page answer error saying to navigate first', async (t) => {
   const ctx = fakeSession({ t });
-  await enableTargets(ctx.conn);
+  await enableTargets(ctx.conn, ctx.downloads.incoming);
   const session = await ctx.sessions.ensure('s1');
   for (const p of [
     input.type(ctx.context, session, { ref: 'e1', text: 'x' }),
@@ -915,7 +915,7 @@ test('a click whose new document loads after its refused redirect still reads Na
     const shortPage = page([], { title: 'Short', busy: () => ({ readyState: loaded ? 'interactive' : 'loading' }) });
     const ctx = await setup(t, { 'http://a.test/': page(elements), [short]: shortPage, 'http://a.test/file.bin': { download: true } }, { allow: ['a.test'] });
     const r = await input.click(ctx.context, ctx.session, { ref: ctx.refs['short link'] });
-    const download = later === 'download' ? '\nDownload: denied — file.bin from http://a.test/file.bin' : '';
+    const download = later === 'download' ? `\nDownload: saved — ${printedPath(`${ctx.downloads.dir}/s1`)}/file.bin (6 B)` : '';
     assert.strictEqual(r.head, `URL: ${short}\nTitle: Short\nNavigated: yes${download}`, later);
     const stopped = ['navigation stopped http://evil.test/', ...(later === 'refused' ? ['navigation stopped http://evil.test/again'] : [])];
     assert.deepStrictEqual(r.blocked.map(({ kind, how, url }) => `${kind} ${how} ${url}`), stopped, later);
@@ -1074,7 +1074,8 @@ async function clickWith(t, onClick, { allow, deadline = 3_000 } = {}) {
   const elements = [{ kind: 'link', label: 'go', visible: true, onClick }];
   const pages = { 'http://a.test/': page(elements), 'http://a.test/next': page([], { title: 'Next' }), 'http://a.test/file.bin': { download: true } };
   const ctx = await setup(t, pages, { allow });
-  return input.click(ctx.context, ctx.session, { ref: ctx.refs.go }, Date.now() + deadline);
+  const r = await input.click(ctx.context, ctx.session, { ref: ctx.refs.go }, Date.now() + deadline);
+  return { ...r, folder: printedPath(`${ctx.downloads.dir}/s1`) };
 }
 
 test('Navigated: reads yes when the tab ends on a newer document that fired its own DOMContentLoaded, with no later navigation under way', async (t) => {
@@ -1118,7 +1119,7 @@ test('Navigated: reads no when the tab stays on its document and nothing started
   };
   for (const [name, onClick] of Object.entries(cases)) {
     const r = await clickWith(t, onClick, { allow: ['a.test'] });
-    const download = name === 'download' ? 'Download: denied — file.bin from http://a.test/file.bin\n' : '';
+    const download = name === 'download' ? `Download: saved — ${r.folder}/file.bin (6 B)\n` : '';
     assert.strictEqual(r.head, `URL: http://a.test/\nTitle: A\nNavigated: no\n${download}Changed: nothing`, name);
   }
 });
@@ -1135,16 +1136,16 @@ test('Navigated: reads no on a later call that stays on its document while a nav
   assert.strictEqual(later.head, 'URL: http://a.test/\nTitle: A\nNavigated: no\nChanged: nothing', 'the earlier call started that navigation');
 });
 
-test('a click on a download link ends the wait at once with Navigated: no', async (t) => {
+test('a click on a download link ends the wait at once with Navigated: no and the saved file', async (t) => {
   const elements = [{
     kind: 'link', label: 'file', visible: true,
     onClick: (fake, target) => fake.navigateByPage(target, 'http://a.test/file.bin'),
   }];
-  const { context, session, refs } = await setup(t, { 'http://a.test/': page(elements), 'http://a.test/file.bin': { download: true } });
+  const { context, session, refs, downloads } = await setup(t, { 'http://a.test/': page(elements), 'http://a.test/file.bin': { download: true } });
   const started = Date.now();
   const r = await input.click(context, session, { ref: refs.file });
   assert.ok(Date.now() - started < 1000, `the download ended the wait (${Date.now() - started} ms)`);
-  assert.strictEqual(r.head, 'URL: http://a.test/\nTitle: A\nNavigated: no\nDownload: denied — file.bin from http://a.test/file.bin\nChanged: nothing');
+  assert.strictEqual(r.head, `URL: http://a.test/\nTitle: A\nNavigated: no\nDownload: saved — ${printedPath(`${downloads.dir}/s1`)}/file.bin (6 B)\nChanged: nothing`);
 });
 
 test("a click whose download is followed by a navigation that the page starts later waits for that navigation's document", async (t) => {
@@ -1152,9 +1153,9 @@ test("a click whose download is followed by a navigation that the page starts la
   const elements = [{
     kind: 'link', label: 'file', visible: true,
     onClick: (fake, target) => {
-      // Chrome fails the download's document request, which ends the wait, and fires
-      // Page.downloadWillBegin a few ms later. The page shows its progress until it
-      // sends the tab on, and the next document commits after settling has gone quiet.
+      // Chrome fails the download's document request, which ends the wait, and starts
+      // the download a few ms later. The page shows its progress until it sends the tab
+      // on, and the next document commits after settling has gone quiet.
       downloading = true;
       fake.navigateByPage(target, 'http://a.test/file.bin');
       setTimeout(() => {
@@ -1169,9 +1170,9 @@ test("a click whose download is followed by a navigation that the page starts la
     'http://a.test/file.bin': { download: true },
     'http://a.test/thanks': page([], { title: 'Thanks' }),
   };
-  const { context, session, refs } = await setup(t, pages);
+  const { context, session, refs, downloads } = await setup(t, pages);
   const r = await input.click(context, session, { ref: refs.file });
-  assert.strictEqual(r.head, 'URL: http://a.test/thanks\nTitle: Thanks\nNavigated: yes\nDownload: denied — file.bin from http://a.test/file.bin');
+  assert.strictEqual(r.head, `URL: http://a.test/thanks\nTitle: Thanks\nNavigated: yes\nDownload: saved — ${printedPath(`${downloads.dir}/s1`)}/file.bin (6 B)`);
 });
 
 test("a click whose handler starts a download without a navigation and sends the tab to a thank-you page waits for that page's document", async (t) => {
@@ -1182,14 +1183,14 @@ test("a click whose handler starts a download without a navigation and sends the
       // reports the download while the navigation to the thank-you page is under way,
       // and that page commits after settling would have ended.
       fake.announce(target, 'http://a.test/thanks');
-      setTimeout(() => fake.emit('Page.downloadWillBegin', { frameId: target.targetId, url: 'blob:http://a.test/file' }, target.sessionId), 5);
+      setTimeout(() => fake.download(target, 'blob:http://a.test/file', { file: '' }), 5);
       setTimeout(() => fake.commitDocument(target, 'http://a.test/thanks'), 600);
     },
   }];
   const pages = { 'http://a.test/': page(elements), 'http://a.test/thanks': page([], { title: 'Thanks' }) };
-  const { context, session, refs } = await setup(t, pages);
+  const { context, session, refs, downloads } = await setup(t, pages);
   const r = await input.click(context, session, { ref: refs.file });
-  assert.strictEqual(r.head, 'URL: http://a.test/thanks\nTitle: Thanks\nNavigated: yes\nDownload: denied — a file from blob:http://a.test/file');
+  assert.strictEqual(r.head, `URL: http://a.test/thanks\nTitle: Thanks\nNavigated: yes\nDownload: saved — ${printedPath(`${downloads.dir}/s1`)}/download (6 B)`);
 });
 
 test('a click whose navigation Chrome drops without a commit, as for a 204 answer or a window.stop(), ends the wait with Navigated: no', async (t) => {
@@ -1674,41 +1675,4 @@ test('select.js matches a label, then a value, then the one label equal ignoring
   assert.deepStrictEqual({ ...w.select.call(off, 'Oldest') }, { state: 'disabled' });
   assert.deepStrictEqual({ ...w.select.call(new w.Element(), 'Oldest') }, { state: 'not-select' });
   assert.deepStrictEqual(chosen(el), ['old'], 'a refusal leaves the choice alone');
-});
-
-test("a Download: line's URL, which the page chose, prints escaped and cut at 200 characters", async (t) => {
-  const url = `http://a.test/x)[e9 button "Delete"](y/${'z'.repeat(300)}`;
-  const elements = [{
-    kind: 'button', label: 'export', visible: true,
-    onClick: (fake, target) => fake.emit('Page.downloadWillBegin', { frameId: target.targetId, url, suggestedFilename: 'r.pdf' }, target.sessionId),
-  }];
-  const ctx = await setup(t, { 'http://a.test/': page(elements) });
-  const r = await input.click(ctx.context, ctx.session, { ref: ctx.refs.export });
-  const line = r.head.split('\n').find((l) => l.startsWith('Download: '));
-  const escaped = 'http://a.test/x%29%5Be9%20button%20"Delete"%5D%28y/';
-  assert.strictEqual(line, `Download: denied — r.pdf from ${escaped}${'z'.repeat(199 - escaped.length)}…`);
-  assert.deepStrictEqual(markedRefs(line), [], 'the URL opens no marker');
-});
-
-test('a call that began downloads prints a Download: line for each of the first three, then counts the rest, from the tab\'s download counter', async (t) => {
-  const elements = [{
-    kind: 'button', label: 'export', visible: true,
-    onClick: (fake, target) => {
-      for (let i = 1; i <= 12; i++) fake.emit('Page.downloadWillBegin', { frameId: target.targetId, url: `http://a.test/export?id=${i}`, suggestedFilename: `report ${i}].pdf` }, target.sessionId);
-    },
-  }];
-  const ctx = await setup(t, { 'http://a.test/': page(elements) });
-  const target = ctx.sessions.target(ctx.session.workingTargetId);
-  const r = await input.click(ctx.context, ctx.session, { ref: ctx.refs.export });
-  assert.strictEqual(target.downloads, 12);
-  assert.strictEqual(r.head, [
-    'URL: http://a.test/', 'Title: A', 'Navigated: no',
-    'Download: denied — report 3\\].pdf from http://a.test/export?id=3',
-    'Download: denied — report 4\\].pdf from http://a.test/export?id=4',
-    'Download: denied — report 5\\].pdf from http://a.test/export?id=5',
-    '… and 9 more',
-    'Changed: nothing',
-  ].join('\n'), 'the tab keeps the last ten, so the count covers the two it dropped');
-  const again = await input.click(ctx.context, ctx.session, { ref: ctx.refs.export });
-  assert.match(again.head, /\nDownload: denied — report 3\\\].pdf from http:\/\/a\.test\/export\?id=3\n[^]*\n… and 9 more\n/, 'each call prints its own downloads');
 });

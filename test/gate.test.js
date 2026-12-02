@@ -20,7 +20,7 @@ const { fakeSession, handleOpened, readPayload, recordingLog, refsIn, waitFor } 
 
 async function setup(t, { allow = ['fake.test'], log } = {}) {
   const ctx = fakeSession({ t, allow, log });
-  await enableTargets(ctx.conn);
+  await enableTargets(ctx.conn, ctx.downloads.incoming);
   const session = await ctx.sessions.ensure('s1');
   const working = ctx.fake.targets.get(session.workingTargetId);
   return { ...ctx, session, working };
@@ -590,7 +590,7 @@ test('ready resolves only once the arming commands have settled', async (t) => {
 
 test('an identity tab whose prerendering switch and Fetch.enable reject before its frame-tree read answers is still claimed, and left open and unarmed; a repaired working tab in that order is left for repair, which arms it', async (t) => {
   const ctx = fakeSession({ t, allow: ['fake.test'], log: recordingLog() });
-  await enableTargets(ctx.conn);
+  await enableTargets(ctx.conn, ctx.downloads.incoming);
   const { fake, sessions } = ctx;
   // A page-opened tab's prerendering switch always rejects, and its first Fetch.enable
   // does, while its frame tree answers late.
@@ -633,7 +633,7 @@ test('an identity tab whose prerendering switch and Fetch.enable reject before i
 
 test('a working tab whose Fetch.enable rejects fails the call with error, and the next call arms it; a rejected prerendering switch passes with a warning', async (t) => {
   const ctx = fakeSession({ t, allow: ['fake.test'], log: recordingLog() });
-  await enableTargets(ctx.conn);
+  await enableTargets(ctx.conn, ctx.downloads.incoming);
   const { fake, sessions } = ctx;
   let failing = true;
   const answer = fake.handlers.get('Fetch.enable');
@@ -685,7 +685,7 @@ test('the rule does not close again, or note, a new tab that the gate refused wh
 
 test('a session tab that arming never reached is not sent disarm commands when the session lets it go', async (t) => {
   const ctx = fakeSession({ t, allow: ['fake.test'] });
-  await enableTargets(ctx.conn);
+  await enableTargets(ctx.conn, ctx.downloads.incoming);
   const { fake, sessions } = ctx;
   // Both tabs are claimed by their session-page URLs, without an ensure to arm them.
   const page = (role) => `${SESSION_PAGE}#role=${role}&session=s1&started=2026-01-01T00%3A00%3A00.000Z`;

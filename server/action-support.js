@@ -57,13 +57,18 @@ function safeUrl(url) {
   return url.replace(RESERVED, '').replace(/[()[\]\s\u0085]/g, (c) => URL_ESCAPES[c] || encodeURIComponent(c));
 }
 
-// Returns page text made safe for a header line: the characters that the renderer
-// reserves are stripped, whitespace is collapsed to one space, and brackets and
-// backslashes are escaped as cappedText escapes a marker field, so the text cannot close
-// or open a marker. The text isn't capped, since a page may legitimately set a long
-// title.
+// Returns page text made safe for a header line: oneLine's text with its brackets and
+// backslashes escaped as cappedText escapes a marker field, so the text cannot close or
+// open a marker. The text isn't capped, since a page may legitimately set a long title.
 function safeText(text) {
-  return (text || '').replace(RESERVED, '').replace(SPACES, ' ').trim().replace(/[\\[\]]/g, '\\$&');
+  return oneLine(text).replace(/[\\[\]]/g, '\\$&');
+}
+
+// Returns page text as one line: stripped of the characters that the renderer reserves,
+// each run of whitespace collapsed to one space, and trimmed. A string that oneLine
+// leaves unchanged prints in a header line as it is, apart from safeText's escapes.
+function oneLine(text) {
+  return (text || '').replace(RESERVED, '').replace(SPACES, ' ').trim();
 }
 
 // Returns page text as one bounded field, such as a marker's name, a tab's title, or a
@@ -79,7 +84,7 @@ function cappedText(text, max = LABEL_MAX) {
 // escapes, for a store that prints it later: cappedText(collapsedText(text, max), max)
 // equals cappedText(text, max).
 function collapsedText(text, max = LABEL_MAX) {
-  return cutText((text || '').replace(RESERVED, '').replace(SPACES, ' ').trim(), max);
+  return cutText(oneLine(text), max);
 }
 
 function letters(word) {
@@ -224,4 +229,4 @@ function releaseObjects(sessions, targetId, objectGroup, deadline) {
     .catch((e) => sessions.log.debug(`releasing ${objectGroup}: ${e.message}`));
 }
 
-module.exports = { OutcomeError, fail, stateLines, codePointBoundary, cutText, workingTarget, requireHttp, pipeClosed, pipeClosedOrTabGone, loadBudget, within, TIMED_OUT, pageState, currentStateLines, releaseObjects, renderSource, LABEL_MAX, URL_MAX, RESERVED, SPACES, WORKING_TAB_GONE, WALK_SOURCE, CLICK_SOURCE, SCROLL_SOURCE, SETTLE_SOURCE, EDIT_SOURCE, SELECT_SOURCE, FOCUSED_SOURCE, DETECT_SOURCE, VISIBLE_SOURCE, FETCH_SOURCE, safeUrl, cappedText, collapsedText, cappedUrl, letters };
+module.exports = { OutcomeError, fail, stateLines, codePointBoundary, cutText, workingTarget, requireHttp, pipeClosed, pipeClosedOrTabGone, loadBudget, within, TIMED_OUT, pageState, currentStateLines, releaseObjects, renderSource, LABEL_MAX, URL_MAX, RESERVED, WORKING_TAB_GONE, WALK_SOURCE, CLICK_SOURCE, SCROLL_SOURCE, SETTLE_SOURCE, EDIT_SOURCE, SELECT_SOURCE, FOCUSED_SOURCE, DETECT_SOURCE, VISIBLE_SOURCE, FETCH_SOURCE, safeUrl, safeText, oneLine, cappedText, collapsedText, cappedUrl, letters };

@@ -474,8 +474,8 @@ test('a real page of thousands of nodes reads as its landmarks and its controls'
 });
 
 test('the fake browser serves a tree this module reads and resolves the nodes behind it', async () => {
-  const { fake, conn, sessions } = fakeSession();
-  await enableTargets(conn);
+  const { fake, conn, sessions, downloads } = fakeSession();
+  await enableTargets(conn, downloads.incoming);
   const session = await sessions.ensure('snapshot');
   const { nodes } = await sessions.send(session.workingTargetId, 'Accessibility.getFullAXTree', {});
   const snapshot = new Snapshot(nodes);

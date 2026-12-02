@@ -74,7 +74,7 @@ async function open({ sessions, gate }, session, url, deadline) {
     fail(envelope.error(UNGATED_TAB));
   }
 
-  const from = { generation: tab.generation, navigations: tab.navigations, sameDocument: tab.sameDocument, downloads: tab.downloads };
+  const from = { generation: tab.generation, navigations: tab.navigations, sameDocument: tab.sameDocument };
   let answer = null;
   try {
     answer = await sessions.send(tab.targetId, 'Page.navigate', { url }, opts);
@@ -86,12 +86,13 @@ async function open({ sessions, gate }, session, url, deadline) {
   if (closedEarly(sessions, tab)) return finishAction(sessions, session, working, before, { deadline, lines: [CLOSED_EARLY] });
   tabRecords.switchWorking(sessions, session, tab.targetId);
 
-  // Chrome commits its error page after a network error, and the wait covers it, with an
-  // acting call's budget. Chrome doesn't commit after net::ERR_ABORTED, as for a 204, a
-  // download, or a URL handed to another application, and its drop of the navigation
-  // ends the wait.
-  const navigationError = answer && answer.errorText ? `Navigation error: ${cappedText(answer.errorText)}` : null;
-  const budget = navigationError ? NAVIGATION_MS : NAVIGATE_LOAD_MS - (Date.now() - started);
+  // After a network error, Chrome commits its error page, and the wait covers it within
+  // an acting call's budget. After net::ERR_ABORTED, as for a 204, a download, or a URL
+  // handed to another application, Chrome drops the navigation, which ends the wait. A
+  // download prints a Download: line in place of the Navigation error: line.
+  const errored = Boolean(answer && answer.errorText);
+  const navigationError = errored && !answer.isDownload ? `Navigation error: ${cappedText(answer.errorText)}` : null;
+  const budget = errored ? NAVIGATION_MS : NAVIGATE_LOAD_MS - (Date.now() - started);
   const navigation = await waitForDocument(sessions, tab, from, { timeout: loadBudget(budget, deadline), deadline })
     .catch((e) => { if (e instanceof TargetGoneError) return null; throw e; });
   // A new tab that closes after the switch, before its page loaded, hands the working

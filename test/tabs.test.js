@@ -11,7 +11,7 @@ const input = require('../server/input');
 const read = require('../server/read');
 const { respond, failureEnvelope } = require('../server/respond');
 const { TargetGoneError } = require('../server/sessions');
-const { fakeSession, handleOpened, recordingLog, refsIn, sleep, waitFor } = require('./helpers');
+const { fakeSession, handleOpened, printedPath, recordingLog, refsIn, sleep, waitFor } = require('./helpers');
 
 const CALL_MS = 20_000;
 // A call deadline that cuts the 5 s window budget short, so a wait that runs out ends
@@ -23,7 +23,7 @@ const IDENTITY_LINE = "identity (the session's label; not a page to work in)";
 async function setup(t, { allow = ['fake.test'], site = {}, log } = {}) {
   const ctx = fakeSession({ t, allow, log });
   t.after(() => ctx.conn.close());
-  await enableTargets(ctx.conn);
+  await enableTargets(ctx.conn, ctx.downloads.incoming);
   Object.assign(ctx.fake.site, {
     'http://fake.test/': page('Home'),
     'http://fake.test/new': page('New'),
@@ -400,27 +400,48 @@ test('new whose Page.navigate answers a network error makes the tab the working 
   assert.deepStrictEqual(session.earlierWorking, [working.targetId]);
 });
 
-test('new whose navigation Chrome drops without a commit, for a 204 answer or a download, makes the tab the working tab with Navigated: no and the Navigation error: line, without waiting out the navigation budget', async (t) => {
+test('new whose navigation Chrome drops without a commit makes the tab the working tab with Navigated: no, without waiting out the navigation budget: a 204 answer prints the Navigation error: line, and a download its Download: line instead', async (t) => {
   for (const [url, served] of [['http://fake.test/no-content', { noContent: true }], ['http://fake.test/file.bin', { download: true }]]) {
     const ctx = await setup(t, { site: { [url]: served } });
     const started = Date.now();
     const answer = await tabsCall(ctx, { op: 'new', target: url });
     const took = Date.now() - started;
     assert.strictEqual(answer.outcome, 'success', url);
-    const download = served.download ? 'Download: denied — file\\.bin from http://fake\\.test/file\\.bin\\n' : '';
-    assert.match(answer.payload, new RegExp(`^URL: about:blank#[0-9a-f]{16}\\nTitle: [^\\n]*\\nNavigated: no\\nNavigation error: net::ERR_ABORTED\\n${download}Changed: not tracked \\(read the page first\\)$`), url);
+    const dropped = served.download ? `Download: saved — ${printedPath(`${ctx.downloads.dir}/s1`)}/file.bin (6 B)` : 'Navigation error: net::ERR_ABORTED';
+    assert.match(answer.payload, /^URL: about:blank#[0-9a-f]{16}\nTitle: [^\n]*\nNavigated: no\n/, url);
+    assert.strictEqual(answer.payload.replace(/^[^]*\nNavigated: no\n/, ''), `${dropped}\nChanged: not tracked (read the page first)`, url);
     assert.ok(took < 2_000, `${url}: the drop ended the wait (${took} ms)`);
     assert.notStrictEqual(ctx.session.workingTargetId, ctx.working.targetId, url);
   }
 });
 
-test("new's Download: line counts the new tab's own downloads, whatever the working tab downloaded before", async (t) => {
+test("new whose navigation Chrome drops waits for the drop with an acting call's 10 s, whether or not the drop was a download", async (t) => {
+  for (const [url, served] of [['http://fake.test/no-content', { noContent: true }], ['http://fake.test/file.bin', { download: true }]]) {
+    const ctx = await setup(t, { site: { [url]: served } });
+    const deadline = Date.now() + 33_000;
+    const waits = [];
+    const waitUntil = ctx.sessions.waitUntil.bind(ctx.sessions);
+    t.mock.method(ctx.sessions, 'waitUntil', (targetId, predicate, opts) => {
+      if (opts && opts.timeout !== undefined && opts.deadline === deadline) waits.push({ timeout: opts.timeout, deadline: opts.deadline });
+      return waitUntil(targetId, predicate, opts);
+    });
+    const answer = await tabsCall(ctx, { op: 'new', target: url }, { deadline });
+    assert.strictEqual(answer.outcome, 'success', url);
+    assert.deepStrictEqual(waits, [{ timeout: 10_000, deadline }], url);
+    t.mock.restoreAll();
+  }
+});
+
+test("new's Download: lines give the new tab's download and one the working tab's page began since the last call, and leave out one that an earlier call reported", async (t) => {
   const first = 'http://fake.test/first.bin';
   const ctx = await setup(t, { site: { [first]: { download: true }, 'http://fake.test/second.bin': { download: true } } });
-  await act(ctx, (session, deadline) => navigation.navigate(ctx.context, session, { url: first, name: 'task' }, deadline));
-  await waitFor(() => ctx.sessions.target(ctx.working.targetId).downloads === 1);
+  const navigated = await act(ctx, (session, deadline) => navigation.navigate(ctx.context, session, { url: first, name: 'task' }, deadline));
+  assert.ok(navigated.payload.includes(`\nDownload: saved — ${printedPath(`${ctx.downloads.dir}/s1`)}/first.bin (6 B)\n`), navigated.payload);
+  const mark = ctx.downloads.mark();
+  ctx.fake.download(ctx.working, 'blob:http://fake.test/later', { file: 'later.bin' });
+  await waitFor(() => ctx.downloads.ended(ctx.session, mark));
   const answer = await tabsCall(ctx, { op: 'new', target: 'http://fake.test/second.bin' });
-  assert.match(answer.payload, /\nNavigation error: net::ERR_ABORTED\nDownload: denied — second\.bin from http:\/\/fake\.test\/second\.bin\nChanged: /);
+  assert.match(answer.payload, /\nNavigated: no\nDownload: saved — \S+\/later\.bin \(6 B\)\nDownload: saved — \S+\/second\.bin \(6 B\)\nChanged: /);
 });
 
 test('new closes the tab, keeps the working tab, and returns the after-acting needs_confirmation on it when the gate refuses a redirect hop, whatever Page.navigate answered', async (t) => {

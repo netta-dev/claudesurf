@@ -357,9 +357,9 @@ test('a release is sent under the request deadline, whether that deadline is spe
 // resolves with the page unit rooted at the dialog and the options that an overlay
 // block renders it under.
 async function wedgedRelease(t) {
-  const { fake, conn, sessions, context } = fakeSession({ t });
+  const { fake, conn, sessions, context, downloads } = fakeSession({ t });
   t.after(() => fake.close());
-  await enableTargets(conn);
+  await enableTargets(conn, downloads.incoming);
   const url = 'http://a.test/';
   const tree = [
     node(1, 'RootWebArea', { children: [2, 3] }),

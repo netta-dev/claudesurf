@@ -90,14 +90,15 @@ function attachGate(sessions, conn, { allow, dir, log }) {
   return { gate, policy, policyFile };
 }
 
-// Returns an in-process fake browser behind a Connection, with Sessions attached as
-// the daemon attaches them after a launch, and the handlers' context over it; the
-// caller enables auto-attach. `log` is the daemon's one logger, which a test replaces
-// with recordingLog() to read the diagnostics back. With `allow`, a list of hosts, the
-// domain gate attaches over an allowlist of them; without it the gate is null, and a
-// handler's pre-check passes every URL. Given the test `t`, settling's quiet window is
-// `quietMs` until the test ends, and null leaves the 500 ms default; without `t` the
-// window is left alone, for tests that don't settle.
+// Returns an in-process fake browser behind a Connection, with Sessions and the
+// download tracker (`downloads`, over a temp downloads directory) attached as the
+// daemon attaches them after a launch, and the handlers' context over it; the caller
+// enables auto-attach, passing `downloads.incoming`. `log` is the daemon's one logger,
+// which a test replaces with recordingLog() to read the diagnostics back. With `allow`,
+// a list of hosts, the domain gate attaches over an allowlist of them; without it the
+// gate is null, and a handler's pre-check passes every URL. Given the test `t`,
+// settling's quiet window is `quietMs` until the test ends, and null leaves the 500 ms
+// default; without `t` the window is left alone, for tests that don't settle.
 function fakeSession({ t, log = silentLog, allow, quietMs = 20 } = {}) {
   if (t) {
     const restore = setEnv({ CLAUDESURF_SETTLE_QUIET_MS: quietMs === null ? null : String(quietMs) });
@@ -115,7 +116,24 @@ function fakeSession({ t, log = silentLog, allow, quietMs = 20 } = {}) {
     gated = attachGate(sessions, conn, { allow, dir, log });
   }
   const { gate, policy, policyFile } = gated;
-  return { fake, conn, sessions, log, gate, policy, policyFile, context: { sessions, gate, policy, log } };
+  const downloadsDir = tmpDir('claudesurf-downloads');
+  leftovers.push(downloadsDir);
+  const downloads = trackDownloads(sessions, conn, downloadsDir, log);
+  return { fake, conn, sessions, log, gate, policy, policyFile, downloads, context: { sessions, gate, policy, log } };
+}
+
+function trackDownloads(sessions, conn, dir, log) {
+  const { Downloads } = require('../server/downloads');
+  const downloads = new Downloads({ sessions, dir, log });
+  downloads.prepare();
+  downloads.attach(conn);
+  return downloads;
+}
+
+// Returns `file` as a Download: line prints it, so an expected line matches when the
+// temp directory is under the home directory.
+function printedPath(file) {
+  return require('../server/download-names').shownPath(file);
 }
 
 async function frameAt({ fake, sessions }, tab, url, owner = {}) {
@@ -130,7 +148,7 @@ async function frameAt({ fake, sessions }, tab, url, owner = {}) {
 // `url`. `site` maps each URL to the fixture that the fake serves there.
 async function navigatedSession({ url, site, ...options }) {
   const ctx = fakeSession(options);
-  await require('../server/browser').enableTargets(ctx.conn);
+  await require('../server/browser').enableTargets(ctx.conn, ctx.downloads.incoming);
   Object.assign(ctx.fake.site, site);
   const session = await ctx.sessions.ensure('s1');
   await require('../server/navigation').navigate(ctx.context, session, { url, name: 'n' });
@@ -302,6 +320,7 @@ async function spawnDaemon({ env = {}, record } = {}) {
       CLAUDESURF_PROFILE_DIR: profile,
       CLAUDESURF_POLICY_FILE: writeAllowlist(dir, ['fake.test', 'frame.test']),
       CLAUDESURF_ACTION_LOG: path.join(dir, 'actions.jsonl'),
+      CLAUDESURF_DOWNLOADS_DIR: path.join(dir, 'downloads'),
       CLAUDESURF_SETTLE_QUIET_MS: '20',
       CLAUDESURF_BROWSER: FAKE_CHROME,
       DISPLAY: ':0',
@@ -387,7 +406,8 @@ function liveBinary() {
   try { return require('../server/browser').locateBinary(); } catch { return null; }
 }
 
-// Launches the real browser against a temp profile with Sessions attached; headless
+// Launches the real browser against a temp profile with Sessions and the download
+// tracker attached, downloads landing in the temp directory's `downloads`; headless
 // unless asked otherwise. Own socket path, so the record lands in the temp
 // directory; the env is restored and the directory removed by close(). With `allow`,
 // a list of hosts, the domain gate attaches over an allowlist of them, which the
@@ -402,9 +422,10 @@ async function liveBrowser({ headless = true, allow } = {}) {
   const sessions = new Sessions(silentLog);
   sessions.attach(conn);
   const { gate, policy, policyFile } = allow ? attachGate(sessions, conn, { allow, dir, log: silentLog }) : {};
-  await browser.enableTargets(conn);
+  const downloads = trackDownloads(sessions, conn, path.join(dir, 'downloads'), silentLog);
+  await browser.enableTargets(conn, downloads.incoming);
   return {
-    conn, child, sessions, dir, gate, policy, policyFile,
+    conn, child, sessions, dir, gate, policy, policyFile, downloads,
     context: { sessions, gate: gate || null, policy: policy || null, log: silentLog },
     close: async () => {
       await conn.send('Browser.close').catch(() => {});
@@ -419,4 +440,4 @@ async function liveBrowser({ headless = true, allow } = {}) {
   };
 }
 
-module.exports = { holdDisplay, silentLog, modesIgnored, recordingLog, tmpDir, tmpSocket, setEnv, withEnv, isolatedPaths, fakeSession, frameAt, navigatedSession, failure, handleOpened, readPayload, refsIn, markedRefs, fakeTools, readToolLog, sleep, flush, waitFor, request, spawnDaemon, mockDaemon, callBridge, liveBinary, liveBrowser, FAKE_CHROME, FAKE_TOOLS };
+module.exports = { holdDisplay, printedPath, silentLog, modesIgnored, recordingLog, tmpDir, tmpSocket, setEnv, withEnv, isolatedPaths, fakeSession, frameAt, navigatedSession, failure, handleOpened, readPayload, refsIn, markedRefs, fakeTools, readToolLog, sleep, flush, waitFor, request, spawnDaemon, mockDaemon, callBridge, liveBinary, liveBrowser, FAKE_CHROME, FAKE_TOOLS };

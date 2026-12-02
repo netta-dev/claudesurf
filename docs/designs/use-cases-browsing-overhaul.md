@@ -192,7 +192,19 @@ A Cloudflare turnstile is a child target. Detection runs across attached targets
 
 ### UC19a — The agent clicks a download link
 
-A click produces a file download rather than a document. The daemon declines it and the action returns saying so, since a download would write to the profile owner's disk on the agent's action and the domain gate never sees it. The result carries `Download: denied — report.pdf from https://app.example/export`, from the file name and URL that Chrome's download event reports.
+A click produces a file download rather than a document, from a link or a blob URL that the page built. Chrome saves the file into the daemon's downloads directory, under a folder named after the session's short id, with the name that the site suggested; a name already taken there gets a number, as in `bill (1).pdf`. The action waits for the download to finish within its budget, and the result carries `Download: saved — ~/.local/share/claudesurf/downloads/7e8b06aa/bill.pdf (212 KB)`. The domain gate checks a download that the page's main frame requests, as it checks a navigation, and refuses one whose host is off the allowlist; it doesn't check a blob or data URL, or a child frame's request.
+
+### UC19b — The agent navigates to a file's URL
+
+`navigate` to a URL that answers with a file saves the file as UC19a does and returns successfully with `Navigated: no` and the `Download:` line; the page is unchanged.
+
+### UC19c — A download is still arriving, or grows too large
+
+A download still under way when the action's 10 s wait for it ends reports `Download: in progress — <path>`, the path that the file is set to take. The file lands there when it finishes, unless another file has taken that name meanwhile; it then gets the next number, and the session's next acting call reports the path that it got. A download whose announced size or received bytes pass 100 MB is cancelled, Chrome deletes its partial file, and the line reads `Download: cancelled — big.iso, over the 100 MB cap`.
+
+### UC19d — A page downloads on its own
+
+A page that starts a download after the agent's action has returned, from a timer for instance, still has the file saved. The session's next acting call reports it, along with the final state of any download that an earlier call reported as in progress. The daemon doesn't prune the downloads directory; the human deletes files there.
 
 ## Input
 

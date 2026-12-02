@@ -8,7 +8,7 @@
 // without a browser.
 
 const envelope = require('./envelope');
-const { fail, stateLines, codePointBoundary, releaseObjects, renderSource, safeUrl, LABEL_MAX, URL_MAX, RESERVED, SPACES } = require('./action-support');
+const { fail, stateLines, codePointBoundary, releaseObjects, renderSource, safeUrl, oneLine, LABEL_MAX, URL_MAX } = require('./action-support');
 const { isMissingContext } = require('./sessions');
 const { OPTION_OWNERS } = require('./snapshot');
 const { REF_SOURCE } = require('./dispatch');
@@ -256,7 +256,7 @@ function modalMark(modal) {
 // Returns the URL for a frame marker. It comes from the page, so it follows a link's
 // rule: a data: URL and one too long to navigate render as their length.
 function markerUrl(url) {
-  const text = url.replace(RESERVED, '').replace(SPACES, ' ').trim();
+  const text = oneLine(url);
   if (/^data:/i.test(text) || text.length > URL_MAX) return omitted(text.length);
   return safeUrl(text);
 }

@@ -519,28 +519,12 @@ test('a trusted click reaches a shadow host whose painted content is in its shad
   assert.strictEqual(await logText(), 'shadow host trusted');
 });
 
-test('navigate to a denied download is an error that leaves the page; a fragment navigate returns promptly with the new URL', { skip }, async () => {
+test('a fragment navigate returns promptly with the new URL', { skip }, async () => {
   await open('actions.html');
-  let started = Date.now();
-  const download = await outcome(navigation.navigate(context, session, { url: `${site.base}/download`, name: 'live read' }));
-  assert.match(download.fail.message, /was a download, which is denied; the page is unchanged/);
-  assert.ok(Date.now() - started < 2000, `the download event ended the wait (${Date.now() - started} ms)`);
-  started = Date.now();
+  const started = Date.now();
   const fragment = await navigation.navigate(context, session, { url: `${site.base}/actions.html#part`, name: 'live read' });
   assert.strictEqual(fragment.head, `URL: ${site.base}/actions.html#part\nTitle: Actions fixture\nNavigated: no\nChanged: not tracked (read the page first)`);
   assert.ok(Date.now() - started < 2000, `the same-document event ended the wait (${Date.now() - started} ms)`);
-});
-
-test('a download link is denied and reads as an unchanged click, without waiting for a load', { skip }, async () => {
-  await open('actions.html');
-  const { refs } = await readAll();
-  const started = Date.now();
-  const r = await input.click(context, session, { ref: refs['Download link'] });
-  // Under deny, Chrome fails the link's document request with net::ERR_ABORTED, which
-  // ends the wait, and fires Page.downloadWillBegin a few ms later; the quiet window
-  // and the change summary still follow.
-  assert.ok(Date.now() - started < 2000, `the failed document request ended the wait (${Date.now() - started} ms)`);
-  assert.strictEqual(r.head, `URL: ${site.base}/actions.html\nTitle: Actions fixture\nNavigated: no\nDownload: denied — fixture.bin from ${site.base}/download\nChanged: nothing`);
 });
 
 test('pushState keeps refs valid; a ref from an earlier read of the same document still clicks', { skip }, async () => {

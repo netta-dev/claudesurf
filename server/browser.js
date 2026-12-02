@@ -144,16 +144,17 @@ async function launch({ binary, profileDir, env, headless = false, log }) {
 const WORKERS = new Set(['worker', 'shared_worker', 'service_worker']);
 const WORKER_FILTER = [...WORKERS].map((type) => ({ type }));
 
-// Sent after every launch, once the attach handlers are registered: new targets pause
-// until released, and downloads are denied. The iframe filter entry is inert at
-// browser level, where Chrome surfaces page targets alone; sessions.js sends a
-// per-target call on every attach, which surfaces out-of-process frames.
-async function enableTargets(conn) {
+// Sets up a launch's browser once the attach handlers are registered. New targets pause
+// until they are released. Chrome saves each download as `<downloadPath>/<guid>` and
+// reports it at browser level as well as on the page's session. The iframe filter entry
+// is inert here, since Chrome surfaces only page targets at browser level; sessions.js
+// surfaces out-of-process frames with a per-target call on each attach.
+async function enableTargets(conn, downloadPath) {
   await conn.send('Target.setAutoAttach', {
     autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
     filter: [{ type: 'page' }, { type: 'iframe' }, ...WORKER_FILTER],
   });
-  await conn.send('Browser.setDownloadBehavior', { behavior: 'deny' });
+  await conn.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath, eventsEnabled: true });
 }
 
 function readRecord() {

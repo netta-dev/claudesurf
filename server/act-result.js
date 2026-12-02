@@ -4,8 +4,8 @@
 //
 // The daemon reports failures during result collection in the head because the
 // action may have changed the page. A closed pipe fails the call.
-// The result for a working tab that disappeared contains the Tab: line and the
-// Opened: lines for tabs opened during the call.
+// The result for a working tab that disappeared contains the Tab: line, the Opened:
+// lines for tabs opened during the call, and the Download: lines.
 
 const envelope = require('./envelope');
 const { TimeoutError } = require('./cdp');
@@ -16,7 +16,7 @@ const { settle, settledLine, UNCHECKED } = require('./settle');
 const { renderChanges } = require('./changes');
 const { detectOrLog, keep, challengeLine } = require('./challenge');
 const { waitForDocument, navigatedVerdict, NAVIGATION_MS } = require('./navigation-wait');
-const { fail, currentStateLines, loadBudget, pipeClosed, cappedText, cappedUrl } = require('./action-support');
+const { fail, currentStateLines, loadBudget, pipeClosed } = require('./action-support');
 
 // The daemon reduces the settling budget to reserve time for the summary, with a
 // floor that allows a probe near the deadline. Detection and the wait for a challenge
@@ -29,20 +29,23 @@ const CLEAR_WAIT_MS = 10_000;
 // wait for a challenge to clear itself. A call with less leaves that document's wait
 // to a later call.
 const CLEAR_WAIT_MIN_MS = 500;
-const DOWNLOAD_LINES = 3;
+// How long a call waits until each download that its session began during the call has
+// ended; the wait stops short of the summary's reserve.
+const DOWNLOAD_WAIT_MS = 10_000;
 const TAB_GONE = 'Tab: the working tab closed during the call; the next call returns to a working tab';
 const MAY_HAVE_RUN = 'the action may have run, but its command timed out; read the page before repeating it';
 
 // Returns the counters of the working tab `t` that the call's result is measured
-// against, with the mark past which a request is the call's own. Sets the call's marks ({ seq,
-// nextTab, workingTargetId, newTab }) on the session; daemon.js clears them when the
-// handler ends.
+// against, with the mark past which a request is the call's own and the one past which
+// the call waits for its session's downloads. Sets the call's marks ({ seq, nextTab,
+// workingTargetId, newTab }) on the session; daemon.js clears them when the handler
+// ends.
 function beforeAction(sessions, session, t) {
   const marks = { seq: session.refusalCount, nextTab: session.nextTab, workingTargetId: t.targetId, newTab: null };
   session.marks = marks;
   return {
-    marks, targetId: t.targetId, navigations: t.navigations, downloads: t.downloads,
-    generation: t.generation, sameDocument: t.sameDocument, requests: requests.mark(),
+    marks, targetId: t.targetId, navigations: t.navigations, generation: t.generation, sameDocument: t.sameDocument,
+    requests: requests.mark(), downloads: sessions.downloads.mark(),
   };
 }
 
@@ -84,13 +87,17 @@ async function finishAction(sessions, session, t, before, opts = {}) {
   let settled = null;
   let detected = null;
   let gone = false;
+  const { downloads } = sessions;
+  const downloadsEnded = () => downloads.ended(session, before.downloads);
+  let downloadsBy = null;
   try {
     // The first wait counts from before the action because its navigation may have
     // committed before this step began. Each later wait counts from where the previous
     // wait ended, so the same stop doesn't end both waits. A navigation counts as seen
     // once a wait has covered it. A navigation that started among the events that ended
     // a wait, including the handler's own wait, gets a wait of its own, and so does one
-    // that started during detection or the wait for a challenge to clear itself.
+    // that started during detection, the wait for a challenge to clear itself, or the
+    // wait for the call's downloads, which spends DOWNLOAD_WAIT_MS once across the loop.
     let start = navigation ? navigation.ended : before;
     for (;;) {
       if (t.navigations > start.navigations) {
@@ -106,6 +113,12 @@ async function finishAction(sessions, session, t, before, opts = {}) {
       if (clearWaitDue(t, detected, reserved)) {
         t.clearWaited = detected.generation;
         await sessions.waitUntil(t.targetId, started, { timeout: CLEAR_WAIT_MS, deadline: reserved });
+        if (started()) continue;
+      }
+      if (!downloadsEnded()) {
+        if (downloadsBy === null) downloadsBy = Math.min(Date.now() + DOWNLOAD_WAIT_MS, reserved === undefined ? Infinity : reserved);
+        const over = () => started() || downloadsEnded();
+        await sessions.waitUntil(t.targetId, over, { timeout: DOWNLOAD_WAIT_MS, deadline: downloadsBy });
         if (started()) continue;
       }
       break;
@@ -154,7 +167,7 @@ async function finishAction(sessions, session, t, before, opts = {}) {
       }
     }
   }
-  if (gone) return { head: [TAB_GONE, ...opened].join('\n'), body: '', outcome: undefined, blocked, challenge: null };
+  if (gone) return { head: [TAB_GONE, ...opened, ...downloads.report(session)].join('\n'), body: '', outcome: undefined, blocked, challenge: null };
 
   const head = [state];
   if (challenge) head.push(challengeLine(challenge));
@@ -162,21 +175,12 @@ async function finishAction(sessions, session, t, before, opts = {}) {
   if (focused) head.push(focused);
   head.push(`Navigated: ${navigated}`);
   if (navigationError) head.push(navigationError);
-  head.push(...opened, ...downloadLines(t, before));
+  head.push(...opened, ...downloads.report(session));
   const unsettled = settled.failed || !settled.settled;
   if (settled.failed) head.push(UNCHECKED);
   else if (!settled.settled) head.push(settledLine(settled));
   if (changed) head.push(changed);
   return { head: head.join('\n'), body, outcome: unsettled ? 'unsettled' : undefined, blocked, challenge };
-}
-
-function downloadLines(t, before) {
-  const total = t.downloads - before.downloads;
-  if (total <= 0) return [];
-  const shown = t.downloadLog.filter((d) => d.n > before.downloads).slice(0, DOWNLOAD_LINES);
-  const lines = shown.map((d) => `Download: denied — ${cappedText(d.file) || 'a file'} from ${cappedUrl(d.url)}`);
-  if (total > shown.length) lines.push(`… and ${total - shown.length} more`);
-  return lines;
 }
 
 // Resolves with the Opened: lines of the tabs attributed during the call, numbered

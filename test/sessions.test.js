@@ -4,6 +4,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert');
+const path = require('path');
 const browser = require('../server/browser');
 const { Sessions, SESSION_PAGE, parseSessionPage } = require('../server/sessions');
 const { fakeSession, sleep, flush, waitFor, isolatedPaths, silentLog, recordingLog, FAKE_CHROME } = require('./helpers');
@@ -18,7 +19,7 @@ const { enableTargets } = browser;
 
 async function setup() {
   const ctx = fakeSession();
-  await enableTargets(ctx.conn);
+  await enableTargets(ctx.conn, ctx.downloads.incoming);
   return ctx;
 }
 
@@ -140,7 +141,7 @@ test('a tab attributed at attach is armed and released though a waiter on its op
   const log = recordingLog();
   const ctx = fakeSession({ log });
   t.after(() => ctx.conn.close());
-  await enableTargets(ctx.conn);
+  await enableTargets(ctx.conn, ctx.downloads.incoming);
   const { fake, sessions } = ctx;
   const session = await sessions.ensure('s1');
   const opener = session.workingTargetId;
@@ -169,7 +170,7 @@ test('a target whose attach step throws before its commands are queued is still 
   const log = recordingLog();
   const ctx = fakeSession({ log });
   t.after(() => ctx.conn.close());
-  await enableTargets(ctx.conn);
+  await enableTargets(ctx.conn, ctx.downloads.incoming);
   const { fake, sessions } = ctx;
   const session = await sessions.ensure('s1');
   sessions.attribute = () => { throw new Error('a broken attribution'); };
@@ -482,7 +483,7 @@ test('dropAll on EOF clears windows, targets, and refs but keeps labels', async 
 });
 
 test('EOF while ensure waits for a role tab rejects it, and ensure on a fresh connection succeeds', async () => {
-  const { fake, sessions } = await setup();
+  const { fake, sessions, downloads } = await setup();
   fake.handle('Target.createTarget', () => ({ targetId: 'never-attached' }));
   const pending = sessions.ensure('s1', { deadline: Date.now() + 100 });
   await fake.waitForCall('Target.createTarget');
@@ -493,7 +494,7 @@ test('EOF while ensure waits for a role tab rejects it, and ensure on a fresh co
   const relaunched = FakeBrowser.inProcess();
   const conn = new Connection(relaunched.readable, relaunched.writable, silentLog);
   sessions.attach(conn);
-  await enableTargets(conn);
+  await enableTargets(conn, downloads.incoming);
   const session = await sessions.ensure('s1');
   assert.ok(session.workingTargetId && session.identityTargetId);
   conn.close();
@@ -508,11 +509,12 @@ test('the session page URL round-trips through parseSessionPage and rejects look
 });
 
 test('Sessions.attach rebinds to the new connection across a relaunch', async (t) => {
-  const { profileDir } = isolatedPaths(t, 'claudesurf-relaunch');
+  const { profileDir, dir } = isolatedPaths(t, 'claudesurf-relaunch');
+  const incoming = path.join(dir, 'incoming');
   const sessions = new Sessions(silentLog);
   const first = await browser.launch({ binary: FAKE_CHROME, profileDir, env: {}, log: silentLog });
   sessions.attach(first.conn);
-  await browser.enableTargets(first.conn);
+  await browser.enableTargets(first.conn, incoming);
   const session = await sessions.ensure('relaunch-session');
   const oldWindow = session.windowId;
   assert.ok(oldWindow !== null);
@@ -524,7 +526,7 @@ test('Sessions.attach rebinds to the new connection across a relaunch', async (t
   const second = await browser.launch({ binary: FAKE_CHROME, profileDir, env: {}, log: silentLog });
   try {
     sessions.attach(second.conn);
-    await browser.enableTargets(second.conn);
+    await browser.enableTargets(second.conn, incoming);
     const again = await sessions.ensure('relaunch-session');
     assert.strictEqual(again, session);
     assert.ok(again.windowId !== null);
@@ -755,7 +757,7 @@ test('ready resolves once Page.enable settles: with null for a tab not armed at 
 test("arming: Network.enable with capture's body buffers, the bypass, prerendering off, and capture's Console and Log are queued before the release of a tab a session page opened, and awaited by repair for the working tab; Fetch.enable goes only under an interceptor", async () => {
   for (const allow of [undefined, ['a.test']]) {
     const ctx = fakeSession({ allow });
-    await enableTargets(ctx.conn);
+    await enableTargets(ctx.conn, ctx.downloads.incoming);
     const { fake, sessions } = ctx;
     const session = await sessions.ensure('s1');
     const working = sessions.target(session.workingTargetId);
@@ -1010,7 +1012,7 @@ test('a waiter whose predicate throws fails with the throw, which is logged, and
   const log = recordingLog();
   const ctx = fakeSession({ log });
   t.after(() => ctx.conn.close());
-  await enableTargets(ctx.conn);
+  await enableTargets(ctx.conn, ctx.downloads.incoming);
   const { fake, sessions } = ctx;
   const session = await sessions.ensure('s1');
   const tab = fake.targets.get(session.workingTargetId);
@@ -1126,19 +1128,6 @@ test("the registry records the loader id that a main-frame commit carries, and a
   const opened = fake.openWindow(tab, 'http://a.test/popup');
   await waitFor(() => sessions.target(opened.targetId) && sessions.target(opened.targetId).url === 'http://a.test/popup');
   assert.strictEqual(sessions.target(opened.targetId).loaderId, opened.documentLoaderId, 'read from the frame tree, since the commit sent no event');
-});
-
-test('a main-frame download is kept on the tab, the last ten, each with the download count after it; a child frame\'s is not', async () => {
-  const { fake, sessions, conn } = await setup();
-  const session = await sessions.ensure('s1');
-  const tab = fake.targets.get(session.workingTargetId);
-  const t = sessions.target(tab.targetId);
-  for (let i = 1; i <= 12; i++) fake.emit('Page.downloadWillBegin', { frameId: tab.targetId, url: `http://a.test/f${i}`, suggestedFilename: `f${i}.bin` }, tab.sessionId);
-  fake.emit('Page.downloadWillBegin', { frameId: 'CHILD', url: 'http://a.test/child.bin', suggestedFilename: 'child.bin' }, tab.sessionId);
-  await flush(conn);
-  assert.strictEqual(t.downloads, 12);
-  assert.deepStrictEqual(t.downloadLog.map((d) => d.n), [3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
-  assert.deepStrictEqual(t.downloadLog.at(-1), { n: 12, url: 'http://a.test/f12', file: 'f12.bin' });
 });
 
 test("forget drops a tab's captured requests and console entries with its in-flight requests", async (t) => {

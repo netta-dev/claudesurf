@@ -126,6 +126,7 @@ class Gate {
     if (t.closing) return { fail: true, close: null };
     const fresh = isNew(t);
     this.refuse(session, this.entry(t, session, { kind: fresh ? 'new tab' : 'navigation', how: 'stopped', url, host }));
+    this.sessions.downloads.refused(session, url);
     return { fail: true, close: fresh ? t : null };
   }
 

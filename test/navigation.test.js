@@ -5,16 +5,17 @@
 const { test } = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
+const path = require('path');
 const { enableTargets } = require('../server/browser');
 const navigation = require('../server/navigation');
 const { respond } = require('../server/respond');
 const { OutcomeError } = require('../server/action-support');
 const { NAVIGATION_MS } = require('../server/navigation-wait');
-const { fakeSession, frameAt, markedRefs, waitFor } = require('./helpers');
+const { fakeSession, frameAt, markedRefs, printedPath, waitFor } = require('./helpers');
 
 async function setup(t, pages = {}, { allow } = {}) {
   const ctx = fakeSession({ t, allow });
-  await enableTargets(ctx.conn);
+  await enableTargets(ctx.conn, ctx.downloads.incoming);
   Object.assign(ctx.fake.site, pages);
   const session = await ctx.sessions.ensure('s1');
   return { ...ctx, session, working: () => ctx.sessions.target(session.workingTargetId) };
@@ -63,17 +64,17 @@ test('navigate labels the session, loads, and returns the page state', async (t)
   assert.match(fail.message, /ERR_NAME_NOT_RESOLVED/);
 });
 
-test('navigate to a denied download is an error that the download event answers before its 300 ms wait for it runs out, and leaves the page; a fragment navigate returns the new URL promptly', async (t) => {
-  const ctx = await setup(t, { 'http://a.test/': page('A'), 'http://a.test/file.bin': { download: true } }, { allow: ['a.test'] });
+test('navigate to a URL that answers with a file saves it and returns Navigated: no with its Download: line, leaving the page; a fragment navigate returns the new URL promptly', async (t) => {
+  const ctx = await setup(t, { 'http://a.test/': page('A'), 'http://a.test/file.bin': { download: { file: 'bill.pdf' } } }, { allow: ['a.test'] });
   await go(ctx, 'http://a.test/');
   const continued = ctx.fake.callsTo('Fetch.continueRequest').length;
   let started = Date.now();
-  const download = await outcome(go(ctx, 'http://a.test/file.bin'));
+  const download = await go(ctx, 'http://a.test/file.bin');
   const took = Date.now() - started;
-  assert.deepStrictEqual({ outcome: download.fail.outcome, message: download.fail.message }, {
-    outcome: 'error', message: 'Navigation to http://a.test/file.bin was a download, which is denied; the page is unchanged',
-  });
-  assert.ok(took < 250, `the download event ended the wait for it (${took} ms)`);
+  const folder = path.join(ctx.downloads.dir, 's1');
+  assert.strictEqual(download.head, `URL: http://a.test/\nTitle: A\nNavigated: no\nDownload: saved — ${printedPath(folder)}/bill.pdf (6 B)\nChanged: not tracked (read the page first)`);
+  assert.strictEqual(fs.readFileSync(path.join(folder, 'bill.pdf'), 'utf8'), 'binary');
+  assert.ok(took < 1000, `the drop and the download's end ended the waits (${took} ms)`);
   assert.strictEqual(ctx.fake.callsTo('Fetch.continueRequest').length, continued + 1, 'its request passed the gate');
   assert.strictEqual(ctx.working().url, 'http://a.test/');
   started = Date.now();
@@ -106,7 +107,7 @@ test('a navigate the gate refuses returns the before-acting needs_confirmation w
   assert.strictEqual(envelope.payload, 'URL: http://a.test/\nTitle: A\nBlocked: [t1] evil.test — navigation to http://evil.test/collect?d=1 (not started)');
 });
 
-test('a redirect hop that the gate refused returns the after-acting needs_confirmation, not the download error', async (t) => {
+test('a redirect hop that the gate refused returns the after-acting needs_confirmation', async (t) => {
   const ctx = await setup(t, { 'http://a.test/': page('A'), 'http://a.test/go': { redirect: 'http://evil.test/landing' } }, { allow: ['a.test'] });
   await go(ctx, 'http://a.test/');
   const started = Date.now();
@@ -291,7 +292,7 @@ test('a navigate whose page moves on as its DOMContentLoaded fires waits for the
   assert.strictEqual(result.head, 'URL: http://a.test/final\nTitle: Final\nNavigated: yes');
 });
 
-test("a child frame's download is not the page's, so a navigate that Chrome drops meanwhile is an error naming net::ERR_ABORTED rather than a download", async (t) => {
+test("a navigate that Chrome drops without isDownload is an error naming net::ERR_ABORTED, though a child frame's download begins meanwhile", async (t) => {
   const ctx = await setup(t, { 'http://a.test/': page('A'), 'http://a.test/no-content': { noContent: true } }, { allow: ['a.test'] });
   const { fake } = ctx;
   await go(ctx, 'http://a.test/');
@@ -299,7 +300,7 @@ test("a child frame's download is not the page's, so a navigate that Chrome drop
   fake.handle('Page.navigate', (params, sid, f) => {
     // Chrome reports a same-process frame's download on the page's session, under the
     // child frame's id.
-    setImmediate(() => fake.emit('Page.downloadWillBegin', { frameId: 'CHILD-FRAME', url: 'http://a.test/file.bin' }, sid));
+    fake.download(fake.bySession(sid), 'http://a.test/file.bin', { frameId: 'CHILD-FRAME' });
     return original(params, sid, f);
   });
   const { fail } = await outcome(go(ctx, 'http://a.test/no-content'));

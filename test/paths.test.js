@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert');
 const path = require('path');
 const os = require('os');
-const { daemonSocketPath, profileDir, browserRecordPath, policyFile, actionLogPath } = require('../server/paths');
+const { daemonSocketPath, profileDir, browserRecordPath, policyFile, actionLogPath, downloadsDir } = require('../server/paths');
 const { withEnv } = require('./helpers');
 
 test('socket defaults to the runtime directory and follows CLAUDESURF_SOCKET', async () => {
@@ -26,6 +26,18 @@ test('profile defaults under XDG_DATA_HOME, then ~/.local/share, and follows CLA
   });
   await withEnv({ CLAUDESURF_PROFILE_DIR: '/tmp/cs-profile' }, () => {
     assert.strictEqual(profileDir(), '/tmp/cs-profile');
+  });
+});
+
+test('downloads default under XDG_DATA_HOME, then ~/.local/share, and follow CLAUDESURF_DOWNLOADS_DIR', async () => {
+  await withEnv({ CLAUDESURF_DOWNLOADS_DIR: null, XDG_DATA_HOME: '/data' }, () => {
+    assert.strictEqual(downloadsDir(), '/data/claudesurf/downloads');
+  });
+  await withEnv({ CLAUDESURF_DOWNLOADS_DIR: null, XDG_DATA_HOME: null }, () => {
+    assert.strictEqual(downloadsDir(), path.join(os.homedir(), '.local', 'share', 'claudesurf', 'downloads'));
+  });
+  await withEnv({ CLAUDESURF_DOWNLOADS_DIR: '/tmp/cs-downloads' }, () => {
+    assert.strictEqual(downloadsDir(), '/tmp/cs-downloads');
   });
 });
 

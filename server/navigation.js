@@ -11,15 +11,13 @@ const { waitForDocument, refusedOwn, NAVIGATION_MS } = require('./navigation-wai
 
 // How long a navigation by URL may take to commit and fire DOMContentLoaded.
 const NAVIGATE_LOAD_MS = 25_000;
-// How long after an aborted navigate the denied-download event may still arrive.
-const DOWNLOAD_EVENT_MS = 300;
 
 // Navigates the working tab to `url`. When the domain gate refuses `url`, the call
-// doesn't navigate: the result carries the working tab's state lines and the gate's
-// entry as `blocked`. Otherwise the call waits for the new document's commit and
-// DOMContentLoaded, then settles there, and ends as every acting call does. A refused
-// redirect hop answers net::ERR_ABORTED, as a denied download does, so the refusal is
-// looked for first.
+// doesn't navigate and returns the working tab's state lines with the gate's entry as
+// `blocked`. Otherwise it waits for the new document's commit and DOMContentLoaded,
+// settles, and finishes like other acting calls. When the URL serves a file or the gate
+// refuses a redirect hop, Chrome ends the navigation without a commit, and the result
+// shows the page that the tab stayed on.
 async function navigate({ sessions, gate }, session, { url, name, description }, deadline) {
   await sessions.setLabel(session, name, description);
   const t = workingTarget(sessions, session);
@@ -29,17 +27,11 @@ async function navigate({ sessions, gate }, session, { url, name, description },
   const before = beforeAction(sessions, session, t);
   const r = await acting(() => sessions.send(t.targetId, 'Page.navigate', { url }, opts));
   if (r.errorText) {
-    if (r.errorText === 'net::ERR_ABORTED') {
-      // The gate's refusal stopped the navigation, which ends finishAction's wait at
-      // once.
-      if (refusedOwn(session, t, before.marks)) return finishAction(sessions, session, t, before, { deadline });
-      // A denied download answers ERR_ABORTED, with Page.downloadWillBegin just before
-      // or after.
-      const downloaded = () => t.downloads > before.downloads;
-      if (await sessions.waitUntil(t.targetId, downloaded, { timeout: DOWNLOAD_EVENT_MS, deadline })) {
-        fail(envelope.error(`Navigation to ${url} was a download, which is denied; the page is unchanged`));
-      }
-    }
+    // Page.navigate reports net::ERR_ABORTED both for a download and for a hop that the
+    // gate refused. Chrome drops the navigation in both cases, which ends finishAction's
+    // wait for its document (waitForDocument) at once.
+    const stayed = r.isDownload || (r.errorText === 'net::ERR_ABORTED' && refusedOwn(session, t, before.marks));
+    if (stayed) return finishAction(sessions, session, t, before, { deadline });
     fail(envelope.error(`Navigation to ${url} failed: ${r.errorText}`));
   }
   const budget = loadBudget(NAVIGATE_LOAD_MS, deadline);

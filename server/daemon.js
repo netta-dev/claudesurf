@@ -11,11 +11,12 @@
 const http = require('http');
 const net = require('net');
 const fs = require('fs');
-const { daemonSocketPath, profileDir, policyFile, actionLogPath } = require('./paths');
+const { daemonSocketPath, profileDir, policyFile, actionLogPath, downloadsDir } = require('./paths');
 const { createLogger } = require('./diagnostics');
 const { validate, withDefaults } = require('./dispatch');
 const browser = require('./browser');
 const { Sessions } = require('./sessions');
+const { Downloads } = require('./downloads');
 const { Policy, normalizeHost } = require('./policy');
 const { Gate } = require('./gate');
 const { ActionLog } = require('./action-log');
@@ -49,6 +50,7 @@ let lastRequestEnv = {};
 const sessions = new Sessions(log);
 const policy = new Policy({ file: policyFile(), log });
 const gate = new Gate({ sessions, policy, log });
+const downloads = new Downloads({ sessions, dir: downloadsDir(), log });
 const actionLog = new ActionLog({ file: actionLogPath(), log });
 const notifier = new Notifier({ log, env: () => toolEnv(process.env, lastRequestEnv) });
 const handoff = new Handoff({ notifier, browserPid: () => (live && !live.conn.closed ? live.child.pid : null), log });
@@ -70,11 +72,16 @@ function ensureBrowser(requestEnv) {
       });
       sessions.attach(launched.conn);
       gate.attach(launched.conn);
+      downloads.attach(launched.conn);
       try {
-        await browser.enableTargets(launched.conn);
+        // `.incoming` is emptied only once this launch holds the profile, so a launch that
+        // fails leaves another daemon's downloads alone.
+        downloads.prepare();
+        await browser.enableTargets(launched.conn, downloads.incoming);
       } catch (e) {
         // Window creation needs auto-attach; closing the pipe exits Chrome.
         launched.conn.close();
+        if (e instanceof browser.SetupError) throw e;
         throw new browser.BrowserError(`Browser setup failed: ${e.message}`);
       }
       live = launched;

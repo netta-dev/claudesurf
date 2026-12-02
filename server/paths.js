@@ -1,10 +1,11 @@
 // The daemon's paths (the command socket, the browser profile, the browser record, the
-// allowlist, and the action log); the graphical variables that the bridge forwards; and
-// the XAUTHORITY check that the browser's and the desktop tools' environments share.
-// The bridge takes the socket path from here too. Each path follows its override, so a
-// worktree daemon started with CLAUDESURF_SOCKET, CLAUDESURF_PROFILE_DIR,
-// CLAUDESURF_POLICY_FILE, and CLAUDESURF_ACTION_LOG uses its own socket, profile,
-// record, allowlist, and log.
+// allowlist, the action log, and the downloads directory); the graphical variables that
+// the bridge forwards; and the XAUTHORITY check that the browser's and the desktop
+// tools' environments share. The bridge takes the socket path from here too. Each path
+// follows its override, so a worktree daemon started with CLAUDESURF_SOCKET,
+// CLAUDESURF_PROFILE_DIR, CLAUDESURF_POLICY_FILE, CLAUDESURF_ACTION_LOG, and
+// CLAUDESURF_DOWNLOADS_DIR uses its own socket, profile, record, allowlist, log, and
+// downloads.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -50,6 +51,14 @@ function actionLogPath() {
   return path.join(stateHome, 'claudesurf', 'actions.jsonl');
 }
 
+// Returns the downloads directory. It holds a folder for each session's saved files and
+// the `.incoming` folder where Chrome writes downloads in progress.
+function downloadsDir() {
+  if (process.env.CLAUDESURF_DOWNLOADS_DIR) return process.env.CLAUDESURF_DOWNLOADS_DIR;
+  const dataHome = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
+  return path.join(dataHome, 'claudesurf', 'downloads');
+}
+
 // Beside the socket, named after it: /run/user/1001/claudesurf.sock records at
 // /run/user/1001/claudesurf.browser.json. Lives in the runtime directory, which is
 // cleared at logout, matching the browser's lifetime.
@@ -59,4 +68,4 @@ function browserRecordPath() {
   return path.join(path.dirname(sock), base + '.browser.json');
 }
 
-module.exports = { daemonSocketPath, profileDir, browserRecordPath, policyFile, actionLogPath, GRAPHICAL_VARS, dropUnreadableXauthority };
+module.exports = { daemonSocketPath, profileDir, browserRecordPath, policyFile, actionLogPath, downloadsDir, GRAPHICAL_VARS, dropUnreadableXauthority };

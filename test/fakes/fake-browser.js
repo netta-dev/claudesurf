@@ -17,10 +17,11 @@
 // Page.frameStartedNavigating, the Page.navigate reply, Page.frameNavigated at commit,
 // and the document's requests. `failNavigation` reports the document request's
 // failure under that id to simulate a dropped navigation or a network failure.
-// `site[url].download` simulates a denied download; `site[url].noContent` simulates
-// a 204 response. Neither navigation commits. The fake fails the document request
-// with net::ERR_ABORTED under its loader id, as it does for a request that the daemon
-// fails. The fake then emits Page.downloadWillBegin for a download.
+// `site[url].download` simulates an attachment; `site[url].noContent` simulates a 204
+// response. Neither navigation commits. The fake fails the document request with
+// net::ERR_ABORTED under its loader id, as it does for a request that the daemon fails,
+// answers Page.navigate with `isDownload` for an attachment, and then starts the
+// download.
 //
 // `site[url].network` lists load requests with `type`, `at`, and `ms` fields.
 // The fake sends their events to a target with Network enabled; `ms: null` keeps a
@@ -60,9 +61,22 @@
 // visibility and response-field state from `visible` and `field`.
 // claudesurfDetect returns `site[url].detect` over defaults for an ordinary page.
 // claudesurfFetch returns `site[url].fetch[url]`.
-// Page.downloadWillBegin uses `site[url].download.file` as the filename, or else the
-// URL's last segment.
+//
+// A download follows Browser.setDownloadBehavior's allowAndName: `download()` emits
+// Page.downloadWillBegin on the reporting target's session and Browser.downloadWillBegin
+// at browser level, writes the partial file as `<downloadPath>/<guid>.crdownload`,
+// reports progress, and completes by writing the whole body there and renaming it to
+// `<downloadPath>/<guid>`, as Chrome 158 does. `site[url].download`, when it is an
+// object, and `download()`'s options, which override it, describe the download: `file`,
+// the suggested filename (the URL's last segment by default); `body`, the content;
+// `total`, the size that the server announced (0 for unknown); `steps`, the received
+// counts of the progress events before completion; `received`, the count that the
+// completion reports; and `hold`, which keeps the download in progress until
+// `finishDownload` or `cancelDownload`. `downloadLink()` starts the download of a
+// same-origin `<a download>` link, whose request the domain gate judges.
 
+const fs = require('fs');
+const crypto = require('crypto');
 const { PassThrough } = require('stream');
 const path = require('path');
 const { pathToFileURL } = require('url');
@@ -118,6 +132,10 @@ class FakeBrowser {
     // requestId → { url, pageUrl } for each request that networkRequest started, which
     // Network.getResponseBody answers by.
     this.requestUrls = new Map();
+    // Browser.setDownloadBehavior's params, and guid → { target, spec, partial, state, saved,
+    // last, cancelAsked } for each download.
+    this.downloadBehavior = null;
+    this.downloads = new Map();
     this.buffer = '';
     this.closed = false;
     this.installDefaults();
@@ -315,17 +333,17 @@ class FakeBrowser {
     return this.createTarget({ url: '', windowId: opener.windowId, openerId: opener.targetId, lateUrl: url, silentFirstCommit: true });
   }
 
-  // Starts a navigation of `target` to `url`, and calls `done` with the URL that it commits,
-  // or null when nothing commits, and the navigation's loader id. `navigationType` is the one
-  // that Page.frameStartedNavigating carries; `entry`, the index of the history entry
-  // that a history step or a reload commits into.
+  // Starts a navigation of `target` to `url`. `done(url, loaderId, isDownload)` gets the
+  // committed URL or null, the loader id, and whether the navigation became a download,
+  // before the commit's events go out. `navigationType` sets Page.frameStartedNavigating's
+  // field; `entry` is the history entry that a history step or reload commits into.
   startNavigation(target, url, done = () => {}, { navigationType, entry } = {}) {
     this.announce(target, url, navigationType);
     const { loaderId } = target;
     this.request(target, url, (reached) => {
       if (reached !== null && this.drops(reached)) {
         this.drop(target, reached, loaderId);
-        done(null);
+        done(null, loaderId, Boolean(this.siteOf(reached).download));
         return;
       }
       if (reached !== null) setImmediate(() => this.commitDocument(target, reached, { entry }));
@@ -333,8 +351,6 @@ class FakeBrowser {
     });
   }
 
-  // Returns whether a navigation that reaches `url` ends without a commit: `url` serves
-  // a download, which Chrome denies, or a 204 answer.
   drops(url) {
     const page = this.siteOf(url) || {};
     return Boolean(page.download || page.noContent);
@@ -342,16 +358,108 @@ class FakeBrowser {
 
   // Ends the navigation under `loaderId` at `url` without a commit, as Chrome does once
   // the response arrives: it fails the document request with net::ERR_ABORTED and,
-  // for a download, fires Page.downloadWillBegin a few ms later.
+  // for an attachment, starts the download a few ms later.
   drop(target, url, loaderId) {
     this.failNavigation(target, 'net::ERR_ABORTED', loaderId);
     if (this.siteOf(url).download) setImmediate(() => this.download(target, url));
   }
 
-  download(target, url) {
-    const { download } = this.siteOf(url) || {};
-    const file = download && typeof download === 'object' && download.file ? download.file : url.split('/').pop();
-    this.emit('Page.downloadWillBegin', { frameId: target.targetId, guid: `G${this.nextRequest++}`, url, suggestedFilename: file }, target.sessionId);
+  // Starts a download of `url` that `target` reports and returns its guid. The willBegin
+  // events go out before it returns, and progress follows asynchronously. `options`
+  // overrides `site[url].download` field by field and adds `frameId`, the frame that
+  // started it (the target's main frame by default), and `via`, the willBegin events in
+  // the order they go out. The fake writes files only once Browser.setDownloadBehavior
+  // has set a `downloadPath`.
+  download(target, url, options = {}) {
+    const site = (this.siteOf(url) || {}).download;
+    const spec = { ...(typeof site === 'object' ? site : {}), ...options };
+    const { frameId = target.targetId, via = ['page', 'browser'], file = url.split('/').pop(), body = 'binary', steps = [0] } = spec;
+    const guid = crypto.randomUUID();
+    const total = spec.total === undefined ? Buffer.byteLength(body) : spec.total;
+    const { downloadPath } = this.downloadBehavior || {};
+    const saved = downloadPath ? path.join(downloadPath, guid) : null;
+    const partial = saved && `${saved}.crdownload`;
+    const entry = { target, spec: { ...spec, body, total }, saved, partial, state: 'inProgress' };
+    this.downloads.set(guid, entry);
+    const params = { frameId, guid, url, suggestedFilename: file };
+    for (const where of via) {
+      if (where === 'page') this.emit('Page.downloadWillBegin', params, target.sessionId);
+      else this.browserEvent('Browser.downloadWillBegin', params);
+    }
+    if (partial) fs.writeFileSync(partial, '');
+    const run = async () => {
+      for (const received of steps) {
+        await new Promise(setImmediate);
+        if (entry.state !== 'inProgress') return;
+        this.progress(guid, { totalBytes: total, receivedBytes: received, state: 'inProgress' });
+      }
+      await new Promise(setImmediate);
+      if (!spec.hold) this.finishDownload(guid);
+    };
+    run();
+    return guid;
+  }
+
+  // Completes a download in progress as Chrome does: the partial file gets the whole body
+  // and is renamed to the path that the completed event carries as `filePath`.
+  finishDownload(guid) {
+    const entry = this.downloads.get(guid);
+    if (!entry || entry.state !== 'inProgress') return;
+    entry.state = 'completed';
+    const { body, total, received = Buffer.byteLength(body) } = entry.spec;
+    if (entry.partial) {
+      fs.writeFileSync(entry.partial, body);
+      fs.renameSync(entry.partial, entry.saved);
+    }
+    this.progress(guid, { totalBytes: total, receivedBytes: received, state: 'completed', ...(entry.saved ? { filePath: entry.saved } : {}) });
+  }
+
+  // Starts the download of a same-origin `<a download>` link in `target`'s main frame.
+  // With Fetch enabled, the link's request pauses as a main-frame document request
+  // without a navigation. When the daemon fails that request, the fake still reports the
+  // download and ends it `canceled` at once, as Chrome 158 does. Takes `download()`'s
+  // options. It doesn't return the guid, which exists only once the daemon answers the
+  // request.
+  downloadLink(target, url, options = {}) {
+    if (!target.fetchEnabled) {
+      this.download(target, url, options);
+      return;
+    }
+    const requestId = `R${this.nextRequest++}`;
+    this.paused.set(requestId, {
+      target,
+      resume: (continued) => {
+        if (continued) {
+          this.download(target, url, options);
+          return;
+        }
+        this.cancelDownload(this.download(target, url, { ...options, hold: true, steps: [] }));
+      },
+    });
+    const request = { url: url.split('#')[0], method: 'GET', headers: {} };
+    this.emit('Fetch.requestPaused', { requestId, request, frameId: target.targetId, resourceType: 'Document' }, target.sessionId);
+  }
+
+  cancelDownload(guid) {
+    const entry = this.downloads.get(guid);
+    if (!entry || entry.state !== 'inProgress') return;
+    entry.state = 'canceled';
+    if (entry.partial) fs.rmSync(entry.partial, { force: true });
+    this.progress(guid, { totalBytes: entry.spec.total, receivedBytes: 0, state: 'canceled' });
+  }
+
+  progress(guid, params) {
+    const entry = this.downloads.get(guid);
+    if (params.state === 'inProgress') entry.last = params;
+    const { target } = entry;
+    this.emit('Page.downloadProgress', { guid, ...params }, target.sessionId);
+    this.browserEvent('Browser.downloadProgress', { guid, ...params });
+  }
+
+  // Emits a browser-level download event, which Chrome sends only once a
+  // Browser.setDownloadBehavior has asked for events.
+  browserEvent(method, params) {
+    if (this.downloadBehavior && this.downloadBehavior.eventsEnabled) this.emit(method, params);
   }
 
   logConsole(target, message) {
@@ -600,7 +708,19 @@ class FakeBrowser {
     const ok = () => ({});
     this.handle('Browser.getVersion', () => ({ product: 'FakeChrome/1.0', protocolVersion: '1.3' }));
     this.handle('Target.setAutoAttach', (p, sid) => this.afterRelease(this.bySession(sid), ok));
-    this.handle('Browser.setDownloadBehavior', ok);
+    this.handle('Browser.setDownloadBehavior', (params) => { this.downloadBehavior = params; return {}; });
+    // On a download's first cancel, the fake resends the download's last progress event
+    // before it answers, as an event already in flight at the daemon's cancel would
+    // arrive, and sends `canceled` after the answer. Later cancels don't resend progress,
+    // so a daemon that cancels again on each progress event fails the test's cancel count
+    // instead of looping.
+    this.handle('Browser.cancelDownload', ({ guid }) => {
+      const entry = this.downloads.get(guid);
+      if (entry && entry.state === 'inProgress' && entry.last && !entry.cancelAsked) this.progress(guid, entry.last);
+      if (entry) entry.cancelAsked = true;
+      setImmediate(() => this.cancelDownload(guid));
+      return {};
+    });
     this.handle('Target.createTarget', ({ url, newWindow }) => {
       const target = this.createTarget({ url, windowId: newWindow ? undefined : this.nextWindow - 1 });
       return { targetId: target.targetId };
@@ -796,8 +916,9 @@ class FakeBrowser {
       if (t.fetchEnabled || this.drops(url)) {
         // The answer waits for the request's outcome, as Chrome's does, and so follows the
         // failure of a dropped navigation's document request.
-        return new Promise((resolve) => this.startNavigation(t, url, (committed, loaderId) => {
-          resolve(committed === null ? { frameId: t.targetId, errorText: 'net::ERR_ABORTED' } : { frameId: t.targetId, loaderId });
+        return new Promise((resolve) => this.startNavigation(t, url, (committed, loaderId, isDownload) => {
+          if (committed !== null) resolve({ frameId: t.targetId, loaderId });
+          else resolve({ frameId: t.targetId, errorText: 'net::ERR_ABORTED', ...(isDownload ? { isDownload } : {}) });
         }));
       }
       this.announce(t, url);

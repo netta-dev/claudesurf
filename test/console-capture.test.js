@@ -133,7 +133,7 @@ test("a Console.enable or Log.enable that Chrome refuses at arming leaves the ta
       }
       throw { code: -32000, message: `'${method}' wasn't found` };
     });
-    await require('../server/browser').enableTargets(ctx.conn);
+    await require('../server/browser').enableTargets(ctx.conn, ctx.downloads.incoming);
     const session = await ctx.sessions.ensure('s1');
     const working = ctx.sessions.target(session.workingTargetId);
     await working.arming;
